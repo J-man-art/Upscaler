@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>AI 영상 업스케일러</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:20px}
+input,select,button,progress,video{width:100%;box-sizing:border-box;margin:8px 0;font-size:16px}
+button,select{padding:12px}
+a{display:block;padding:14px;text-align:center;border:2px solid;border-radius:8px}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<h1>AI 영상 업스케일러</h1>
+<p>영상은 서버로 보내지 않고 이 기기에서 처리해요. 처음엔 5~10초 영상으로 해보세요.</p>
+<input id="file" type="file" accept="video/*">
+<select id="res">
+  <option value="1080">1080p</option>
+  <option value="1440">2K (1440p)</option>
+  <option value="2160">4K (2160p, 폰에선 느림)</option>
+</select>
+<video id="orig" controls playsinline muted hidden></video>
+<select id="fps">
+  <option value="0">원본 프레임</option>
+  <option value="60">60fps</option>
+</select>
+<label><input id="smooth" type="checkbox" style="width:auto"> 부드러운 슬로우 (중간 장면 생성, 60fps)</label>
+<select id="speed">
+  <option value="1">속도 1배</option>
+  <option value="0.25">0.25배</option>
+  <option value="0.4">0.4배</option>
+  <option value="0.5">0.5배</option>
+  <option value="2">2배</option>
+</select>
+<p>속도 적용 구간(초). 비우면 전체예요.</p>
+<input id="from" type="number" min="0" step="0.1" inputmode="decimal" placeholder="시작">
+<button id="setFrom">지금 위치를 시작으로</button>
+<input id="to" type="number" min="0" step="0.1" inputmode="decimal" placeholder="끝">
+<button id="setTo">지금 위치를 끝으로</button>
+<select id="model">
+  <option value="websr/cnn-m">빠름 (폰 추천)</option>
+  <option value="realesrgan/x4v3">고화질 (많이 느림)</option>
+</select>
+<button id="start">변환 시작</button>
+<button id="cancel" hidden>취소</button>
+<progress id="bar" max="1" value="0"></progress>
+<p id="status"></p>
+<video id="preview" controls playsinline hidden></video>
+<a id="save" hidden>저장하기</a>
+
+<script id="worker" type="text/js-worker">
+importScripts('https://cdn.jsdelivr.net/npm/@websr/websr@0.1.1/dist/websr.js');
+const even = n => Math.round(n / 2) * 2;
+const say = t => postMessage({ status: t });
+// 간이 옵티컬 플로우: 블록 매칭으로 움직임을 찾고 GPU로 중간 장면 생성
+function makeInterpolator(W, H) {
+  const k = Math.min(1, 270 / Math.min(W, H));
+  const w = Math.round(W * k), h = Math.round(H * k), B = 8, R = 6;
+  const bw = Math.ceil(w / B), bh = Math.ceil(h / B);
+  const small = new OffscreenCanvas(w, h);
+  const sctx = small.getContext('2d', { willReadFrequently: true });
+  const gray = img => {
+    sctx.drawImage(img, 0, 0, w, h);
+    const d = sctx.getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
+    for (let i = 0; i < g.length; i++) g[i] = .3 * d[i*4] + .6 * d[i*4+1] + .1 * d[i*4+2];
+    return g;
+  };
+  const at = (g, x, y) => g[Math.max(0, Math.min(h-1, y)) * w + Math.max(0, Math.min(w-1, x))];
+  function flow(a, b) {
+    const raw = [];
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      let best = 1e9, err = 0, bu = 0, bv = 0;
+      for (let v = -R; v <= R; v++) for (let u = -R; u <= R; u++) {
+        let s = 0;
+        for (let j = -2; j < B + 2; j += 2) for (let i = -2; i < B + 2; i += 2) {
+          const px = x * B + i, py = y * B + j;
+          s += Math.abs(at(a, px - u, py - v) - at(b, px + u, py + v));
+        }
+        s /= 36;
+        const cost = s + .4 * (Math.abs(u) + Math.abs(v));
+        if (cost < best) { best = cost; err = s; bu = u; bv = v; }
+      }
+      raw.push([bu, bv, err]);
+    }
+    const out = new Float32Array(bw * bh * 4);
+    const med = list => list.sort((p, q) => p - q)[list.length >> 1];
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      const near = [];
+      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++)
+        near.push(raw[Math.max(0, Math.min(bh-1, y+j)) * bw + Math.max(0, Math.min(bw-1, x+i))]);
+      const n = (y * bw + x) * 4;
+      out[n] = 2 * med(near.map(p => p[0])) / (bw * B);
+      out[n+1] = 2 * med(near.map(p => p[1])) / (bh * B);
+      out[n+2] = Math.max(0, Math.min(1, (raw[y * bw + x][2] - 12) / 12));
+    }
+    return out;
+  }
+  const canvas = new OffscreenCanvas(W, H);
+  const gl = canvas.getContext('webgl2');
+  const shader = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, shader(gl.VERTEX_SHADER, `#version 300 es
+    out vec2 uv;
+    void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+      uv = vec2(p.x, 1.0 - p.y); gl_Position = vec4(p * 2.0 - 1.0, 0, 1); }`));
+  gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float;
+    uniform sampler2D A, B, F; uniform float t; uniform vec2 cover;
+    in vec2 uv; out vec4 color;
+    void main(){
+      vec3 f = texture(F, uv * cover).xyz;
+      vec2 m = f.xy / cover;
+      vec4 a = texture(A, uv - t * m), b = texture(B, uv + (1.0 - t) * m);
+      vec4 near = t < 0.5 ? texture(A, uv) : texture(B, uv);
+      float bad = max(f.z, smoothstep(0.12, 0.3, distance(a.rgb, b.rgb)));
+      color = mix(mix(a, b, t), near, bad);
+    }`));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  const textures = [0, 1, 2].map(i => {
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tex);
+    for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.uniform1i(gl.getUniformLocation(prog, 'ABF'[i]), i);
+    return tex;
+  });
+  // 블록 격자가 화면보다 살짝 클 수 있어 좌표 보정
+  gl.uniform2f(gl.getUniformLocation(prog, 'cover'), w / (bw * B), h / (bh * B));
+  const tLoc = gl.getUniformLocation(prog, 't');
+  const upload = (i, ...args) => {
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.texImage2D(gl.TEXTURE_2D, 0, ...args);
+  };
+  return {
+    canvas, gray, flow,
+    setPair(imgA, imgB, field) {
+      upload(0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, imgA);
+      upload(1, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, imgB);
+      upload(2, gl.RGBA16F, bw, bh, 0, gl.RGBA, gl.FLOAT, field);
+    },
+    draw(t) { gl.uniform1f(tLoc, t); gl.drawArrays(gl.TRIANGLES, 0, 3); return canvas; }
+  };
+}
+
+onmessage = async ({ data: { file, model, TARGET, FPS, speed, from, to, smooth } }) => {
+  let sr, input;
+  try {
+    say('AI 모델 불러오는 중...');
+    const MB = await import('https://cdn.jsdelivr.net/npm/mediabunny@1.66.8/dist/bundles/mediabunny.min.mjs');
+    const SR = self.WebSR.default || self.WebSR;
+    const gpu = await SR.initWebGPU();
+    if (!gpu) throw new Error('GPU를 사용할 수 없어요.');
+
+    const name = model;
+    const res = await fetch(`https://cdn.jsdelivr.net/gh/sb2702/websr@v0.1.0/weights/${name}.bin`);
+    if (!res.ok) throw new Error('모델 다운로드 실패');
+    const weights = SR.parseBinaryWeights(await res.arrayBuffer());
+
+    input = new MB.Input({ source: new MB.BlobSource(file), formats: MB.ALL_FORMATS });
+    const track = await input.getPrimaryVideoTrack();
+    if (!track) throw new Error('영상 트랙이 없어요.');
+    const w = await track.getDisplayWidth();
+    const h = await track.getDisplayHeight();
+    const k = TARGET / Math.min(w, h);
+    if (k <= 1) throw new Error('선택한 해상도가 원본보다 커야 해요.');
+
+    const src = new OffscreenCanvas(w, h);
+    const srcCtx = src.getContext('2d');
+    const ai = new OffscreenCanvas(w, h);
+    const out = new OffscreenCanvas(even(w * k), even(h * k));
+    const outCtx = out.getContext('2d');
+    outCtx.imageSmoothingQuality = 'high';
+    sr = new SR({ network_name: name, weights, gpu, canvas: ai, resolution: { width: w, height: h } });
+
+    // 원본 시각 -> 결과 시각 (구간만 속도 변경)
+    const map = t => t <= from ? t
+      : t <= to ? from + (t - from) / speed
+      : from + (to - from) / speed + (t - to);
+    let next = 0;
+    const duration = await track.computeDuration();
+    let ip = null, prev = null;
+    const emit = (frames, img) =>
+      frames.push(new MB.VideoSample(img, { timestamp: next / FPS, duration: 1 / FPS }));
+    // 이전 장면과 현재 장면 사이를 채움
+    const interpolate = (sample, start, end) => {
+      ip ||= makeInterpolator(out.width, out.height);
+      const frames = [], g = ip.gray(out);
+      if (prev && next / FPS < start - 1e-6) {
+        ip.setPair(prev.img, out, ip.flow(prev.gray, g));
+        for (; next / FPS < start - 1e-6; next++)
+          emit(frames, ip.draw(Math.max(0, (next / FPS - prev.start) / (start - prev.start))));
+      }
+      prev ||= { img: new OffscreenCanvas(out.width, out.height) };
+      prev.img.getContext('2d').drawImage(out, 0, 0);
+      prev.gray = g; prev.start = start;
+      if (sample.timestamp + sample.duration >= duration - 0.005) // 마지막 장면
+        for (; next / FPS < end - 1e-6; next++) emit(frames, out);
+      return frames.length ? frames : null;
+    };
+    // 리샘플 방식: 느려지면 목소리 톤도 낮아짐
+    const stretch = sample => {
+      const t = sample.timestamp;
+      const rate = t >= from && t < to ? speed : 1;
+      const n = sample.numberOfFrames, ch = sample.numberOfChannels;
+      const m = Math.max(1, Math.round(n / rate));
+      const data = new Float32Array(m * ch);
+      const plane = new Float32Array(n);
+      for (let c = 0; c < ch; c++) {
+        sample.copyTo(plane, { planeIndex: c, format: 'f32-planar' });
+        for (let i = 0; i < m; i++) {
+          const x = Math.min(n - 1, i * rate), j = Math.floor(x);
+          const b = plane[Math.min(n - 1, j + 1)];
+          data[c * m + i] = plane[j] + (b - plane[j]) * (x - j);
+        }
+      }
+      return new MB.AudioSample({ data, format: 'f32-planar', numberOfChannels: ch,
+        sampleRate: sample.sampleRate, timestamp: map(t) });
+    };
+
+    const target = new MB.BufferTarget();
+    const output = new MB.Output({ format: new MB.Mp4OutputFormat(), target });
+    const conversion = await MB.Conversion.init({
+      input, output,
+      video: {
+        codec: 'avc',
+        bitrate: MB.QUALITY_HIGH,
+        forceTranscode: true,
+        processedWidth: out.width,
+        processedHeight: out.height,
+        process: async sample => {
+          sample.draw(srcCtx, 0, 0, w, h); // 세로 영상 회전 반영
+          const bitmap = await createImageBitmap(src);
+          await sr.render(bitmap);
+          outCtx.drawImage(ai, 0, 0, out.width, out.height);
+          bitmap.close();
+          const start = map(sample.timestamp);
+          const end = map(sample.timestamp + sample.duration);
+          if (!FPS) return new MB.VideoSample(out, { timestamp: start, duration: end - start });
+          if (smooth) return interpolate(sample, start, end);
+          // 고정 FPS: 빈 칸은 같은 프레임으로 채움 (잔상 없음)
+          const frames = [];
+          for (; next / FPS < end - 1e-6; next++)
+            frames.push(new MB.VideoSample(out, { timestamp: next / FPS, duration: 1 / FPS }));
+          return frames.length ? frames : null;
+        }
+      },
+      audio: speed !== 1 ? { process: stretch } : {}
+    });
+    if (!conversion.isValid || !conversion.utilizedTracks.some(t => t.type === 'video'))
+      throw new Error('이 기기에서 변환할 수 없는 영상 형식이에요.');
+    const lostAudio = conversion.discardedTracks.some(d => d.track.type === 'audio');
+
+    conversion.onProgress = p => postMessage({ progress: p });
+    await conversion.execute();
+    postMessage({ done: target.buffer, lostAudio }, [target.buffer]);
+  } catch (e) {
+    postMessage({ error: e.message });
+  }
+};
+</script>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+let worker = null, url = null, lock = null, sw = null, lastPct = -1;
+const title = document.title;
+navigator.serviceWorker?.register('sw.js').then(r => sw = r).catch(() => {});
+
+function notify(text) {
+  if (window.Notification?.permission !== 'granted') return;
+  sw?.showNotification('영상 업스케일러', { body: text, tag: 'upscale', silent: true })
+    .catch(() => {});
+}
+
+async function keepAwake() {
+  try { lock = await navigator.wakeLock?.request('screen'); } catch {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (worker && !document.hidden) keepAwake();
+});
+
+function finish(message) {
+  worker?.terminate();
+  worker = null;
+  lock?.release();
+  document.title = title;
+  say(message);
+  $('start').disabled = false;
+  $('cancel').hidden = true;
+}
+
+$('cancel').onclick = () => { finish('취소했어요.'); notify('변환 취소'); };
+
+let origUrl = null;
+$('file').onchange = () => {
+  const f = $('file').files[0];
+  if (origUrl) URL.revokeObjectURL(origUrl);
+  origUrl = f ? URL.createObjectURL(f) : null;
+  $('orig').src = origUrl || '';
+  $('orig').hidden = !f;
+  $('from').value = $('to').value = '';
+};
+$('setFrom').onclick = () => $('from').value = $('orig').currentTime.toFixed(1);
+$('setTo').onclick = () => $('to').value = $('orig').currentTime.toFixed(1);
+
+$('start').onclick = async () => {
+  const file = $('file').files[0];
+  if (!file) return say('영상을 먼저 선택하세요.');
+  if (!navigator.gpu || !window.VideoEncoder)
+    return say('이 브라우저는 지원하지 않아요. 최신 크롬으로 열어보세요.');
+
+  const from = Number($('from').value) || 0;
+  const to = $('to').value === '' ? 1e9 : Number($('to').value);
+  if (to <= from) return say('끝 시간이 시작보다 커야 해요.');
+
+  $('start').disabled = true;
+  $('cancel').hidden = false;
+  $('save').hidden = $('preview').hidden = true;
+  $('bar').value = 0;
+  lastPct = -1;
+  try { await window.Notification?.requestPermission(); } catch {}
+  keepAwake();
+
+  const code = $('worker').textContent;
+  const src = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+  worker = new Worker(src);
+  worker.onerror = e => finish('실패: ' + (e.message || '작업을 시작하지 못했어요.'));
+  worker.onmessage = ({ data }) => {
+    if (data.status) say(data.status);
+    if (data.error) { notify('변환 실패'); finish('실패: ' + data.error); }
+    if (data.progress !== undefined) {
+      const pct = Math.floor(data.progress * 100);
+      if (pct === lastPct) return;
+      lastPct = pct;
+      $('bar').value = data.progress;
+      say(`변환 중 ${pct}%`);
+      document.title = `${pct}% 변환 중`;
+      notify(`변환 중 ${pct}%`);
+    }
+    if (data.done) {
+      if (url) URL.revokeObjectURL(url);
+      url = URL.createObjectURL(new Blob([data.done], { type: 'video/mp4' }));
+      $('preview').src = $('save').href = url;
+      $('save').download = file.name.replace(/\.[^.]*$/, '') + `_${$('res').value}p.mp4`;
+      $('preview').hidden = $('save').hidden = false;
+      notify('변환 완료! 눌러서 저장하세요.');
+      finish(data.lostAudio ? '완료. 단, 오디오는 빠졌어요.' : '완료!');
+    }
+  };
+  worker.postMessage({ file, model: $('model').value, TARGET: Number($('res').value),
+    smooth: $('smooth').checked,
+    FPS: $('smooth').checked ? 60 : Number($('fps').value), speed: Number($('speed').value), from, to });
+};
+</script>
+</body>
+</html>
